@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         优学院助手 + 文档工具（日程/刷课/互评/读书 + MD转Word·PDF + 电子签名）
 // @namespace    https://github.com/BrocadeHutHost
-// @version      5.14.0
+// @version      5.15.0
 // @description  优学院近七天日程（只读活动日历）+ 刷课助手(倍速守卫/自动答题/题库) + 作业互评面板 + 求是读书 + 外观设置 + Markdown 转 Word/PDF(直出下载) + Word 转 PDF + 图片工具 + 手绘电子签名。（已移除课程签到功能，请诚信签到打卡）
 // @author       BrocadeHutHost
 // @match        *://*/*
@@ -2969,7 +2969,413 @@
         } catch (e) {}
     }
 
-    /* ============================================================
+/* ============================================================
+     * 课堂点名统计（只读）
+     * ------------------------------------------------------------
+     * 数据来源（全部只读 GET，逐条低频，只查本人账号）：
+     *   课程列表  {lms}/courseapi/courses/students?keyword=&publishStatus=1&type=1&pn=1&ps=50
+     *   课堂列表  {lms}/courseapi/wisdomClassroom/student/getClassroomList?ocId=&status=&pageNum=&pageSize=&order=0&lang=zh
+     *   课堂活动  {app}/wisdomClassroom/student/classroomActivitys?classroomId=&pageNum=&pageSize=
+     *   其中 {app} = https://application.dgut.edu.cn/classroomapi（与签到模块同一个域）。
+     *
+     * 判定规则（与站点前端的字段一致，见 AGENTS.md 7.15）：
+     *   · 点名活动 = relationType === 1（二维码签到 / 数字码签到 / 一键签到都算一次点名）；
+     *   · scoreType === 0 是「选人」（互动，不是考勤），默认不计入点名，可在界面勾选计入；
+     *   · status === 0 且活动已结束（state !== 1）→ 缺勤；status 非 0 → 出勤；
+     *   · 缺勤课时按「一次点名缺勤 = 2 课时」折算（ATT_HOURS_PER_ABSENCE）。
+     *
+     * 只做统计，不提交任何东西；被判定的「状态异常」会单独计数并在界面提示，
+     * 免得接口字段变化时又出现「静默显示 0」这类问题。
+     * ============================================================ */
+    const ATT_APP_BASE = 'https://application.dgut.edu.cn/classroomapi';
+    const ATT_CFG_KEY = 'dgut_attendance_cfg';
+    const ATT_CACHE_KEY = 'dgut_attendance_cache';
+    const ATT_HOURS_PER_ABSENCE = 2;      // 一次点名缺勤 = 2 课时
+    const ATT_PAGE_SIZE = 100;            // 课堂列表分页大小
+    const ATT_PAGE_MAX = 10;
+    const ATT_REQUEST_GAP_MS = 120;       // 请求间隔（低频，避免触发风控）
+    const ATT_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+    const ATT_CACHE_MAX = 1200;
+    const DEFAULT_ATT_CFG = { recentClassrooms: 30, includePick: false };
+    let gAttRunning = false, gAttCancel = false;
+    let gAttRows = null, gAttAt = 0, gAttError = '', gAttProgress = '', gAttHint = '';
+
+    GM_addStyle(`
+        .dgut-att-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+        .dgut-att-table th, .dgut-att-table td { padding: 6px 8px; text-align: center; border-bottom: 1px solid var(--dgut-outline-variant); white-space: nowrap; }
+        .dgut-att-table th { color: var(--dgut-on-surface-variant); font-weight: 700; }
+        .dgut-att-table tr.dgut-att-detail td { border-bottom: 1px solid var(--dgut-outline-variant); background: var(--dgut-surface-2); white-space: normal; }
+    `);
+
+    function attCfg() { try { return Object.assign({}, DEFAULT_ATT_CFG, GM_getValue(ATT_CFG_KEY, {}) || {}); } catch (e) { return Object.assign({}, DEFAULT_ATT_CFG); } }
+    function attSaveCfg(patch) { try { GM_setValue(ATT_CFG_KEY, Object.assign(attCfg(), patch)); } catch (e) {} }
+    function attSleep(ms) { return new Promise(r => setTimeout(r, Math.max(0, ms))); }
+
+    /* ---------------- 缓存（按课堂粒度，避免每次重开都重新扫一遍） ---------------- */
+    function attCacheRead() {
+        try {
+            const c = GM_getValue(ATT_CACHE_KEY, null);
+            if (!c || typeof c !== 'object') return {};
+            return c;
+        } catch (e) { return {}; }
+    }
+    function attCacheWrite(map) {
+        try {
+            const keys = Object.keys(map);
+            if (keys.length > ATT_CACHE_MAX) {
+                keys.sort((a, b) => (map[a].at || 0) - (map[b].at || 0));
+                for (const k of keys.slice(0, keys.length - ATT_CACHE_MAX)) delete map[k];
+            }
+            GM_setValue(ATT_CACHE_KEY, map);
+        } catch (e) {}
+    }
+
+    /* ---------------- 纯函数（回归测试会真正执行） ---------------- */
+    /** 从课程接口返回里取课程列表 */
+    function attCourseListOf(res) {
+        if (!res || typeof res !== 'object') return [];
+        const box = res.result || res.data || res;
+        const list = box && (box.courseList || box.list || (Array.isArray(box) ? box : null));
+        return Array.isArray(list) ? list : [];
+    }
+    /** 课程 id / 名称：站点不同接口一个用 id、一个用 ocId / courseId，这里统一兜住 */
+    function attCourseIdOf(c) {
+        if (!c || typeof c !== 'object') return '';
+        const v = c.ocId != null ? c.ocId : (c.courseId != null ? c.courseId : c.id);
+        return v == null ? '' : String(v);
+    }
+    function attCourseNameOf(c) {
+        if (!c || typeof c !== 'object') return '';
+        return String(c.courseName || c.name || c.title || '').trim();
+    }
+    /** 课堂 id / 标题 / 时间：接口给的是 relationId + timeDisplay（见站点 Classroom 模型） */
+    function attClassroomIdOf(c) {
+        if (!c || typeof c !== 'object') return '';
+        const v = c.id != null ? c.id : (c.relationId != null ? c.relationId : c.classroomId);
+        return v == null ? '' : String(v);
+    }
+    function attClassroomTitleOf(c) {
+        if (!c || typeof c !== 'object') return '';
+        return String(c.title || c.name || '').trim();
+    }
+    function attClassroomTimeOf(c) {
+        if (!c || typeof c !== 'object') return '';
+        return String(c.timeDisplay || c.time || c.startTime || '').trim();
+    }
+    /** 从课堂活动接口返回里取列表 */
+    function attActivityListOf(res) {
+        if (!res || typeof res !== 'object') return [];
+        const box = res.result || res.data || res;
+        const list = box && (box.list || box.activityList || (Array.isArray(box) ? box : null));
+        return Array.isArray(list) ? list : [];
+    }
+    function attTotalOf(res) {
+        const box = (res && (res.result || res.data)) || res || {};
+        const n = Number(box.total);
+        return isFinite(n) ? n : 0;
+    }
+    /**
+     * 归类一个课堂活动（纯函数）：
+     *   { kind: 'rollcall' | 'pick' | 'other', ongoing, ended, signed, absent, unknown }
+     *   · rollcall = relationType === 1（签到/点名）
+     *   · pick     = relationType === 1 且 scoreType === 0（选人，站点把它归在签到类，但属互动）
+     *   · signed   = status 是有限数且不等于 0
+     *   · absent   = 点名 + 已结束 + status === 0
+     *   · unknown  = 点名但 status 不是数字（接口字段可能变了）
+     */
+    function attActivityInfo(a) {
+        const rt = Number(a && a.relationType);
+        const st = Number(a && a.scoreType);
+        const state = Number(a && a.state);
+        const status = Number(a && a.status);
+        const isAtt = rt === 1;
+        const kind = !isAtt ? 'other' : (st === 0 ? 'pick' : 'rollcall');
+        const ongoing = state === 1;
+        const ended = !ongoing;
+        const statusKnown = Number.isFinite(status);
+        const signed = statusKnown && status !== 0;
+        const absent = kind === 'rollcall' && ended && statusKnown && status === 0;
+        const unknown = isAtt && !statusKnown;
+        return { kind, ongoing: ongoing, ended: ended, signed: signed, absent: absent, unknown: unknown, status: status, scoreType: st, state: state };
+    }
+    /** 一次「点名」的类型文字（与站点 i18n 对齐） */
+    function attKindText(a) {
+        const st = Number(a && a.scoreType);
+        if (st === 1) return '二维码签到';
+        if (st === 2) return '数字码签到';
+        if (st === 3) return '一键签到';
+        if (st === 0) return '选人';
+        return '点名';
+    }
+    /**
+     * 汇总一个课堂的活动（纯函数，回归测试真正执行）。
+     * includePick=true 时把「选人」也算作一次点名（默认不算）。
+     * 返回 { id, title, time, rollCalls, absents, picks, unknown, absentList }
+     */
+    function attSummarizeClassroom(classroom, activities, includePick) {
+        const cl = classroom || {};
+        const out = {
+            id: attClassroomIdOf(cl), title: attClassroomTitleOf(cl), time: attClassroomTimeOf(cl),
+            rollCalls: 0, absents: 0, picks: 0, unknown: 0, absentList: [], total: 0,
+        };
+        const list = Array.isArray(activities) ? activities : [];
+        out.total = list.length;
+        for (const a of list) {
+            if (!a || typeof a !== 'object') continue;
+            const info = attActivityInfo(a);
+            if (info.kind === 'pick') { out.picks += 1; if (!includePick) continue; }
+            else if (info.kind !== 'rollcall') continue;
+            out.rollCalls += 1;
+            if (info.unknown) { out.unknown += 1; continue; }
+            if (info.absent) {
+                out.absents += 1;
+                out.absentList.push({
+                    kind: attKindText(a),
+                    id: a.relationId != null ? a.relationId : (a.id != null ? a.id : ''),
+                });
+            }
+        }
+        return out;
+    }
+    /** 汇总一个课程（纯函数） */
+    function attSummarizeCourse(courseName, classroomRows) {
+        const rows = Array.isArray(classroomRows) ? classroomRows : [];
+        const s = { courseName: courseName || '', classrooms: rows.length, rollCalls: 0, absents: 0, picks: 0, unknown: 0, hours: 0, rows: rows };
+        for (const r of rows) {
+            s.rollCalls += Number(r.rollCalls) || 0;
+            s.absents += Number(r.absents) || 0;
+            s.picks += Number(r.picks) || 0;
+            s.unknown += Number(r.unknown) || 0;
+        }
+        s.hours = s.absents * ATT_HOURS_PER_ABSENCE;
+        return s;
+    }
+    /** 全部课程汇总 */
+    function attSummarizeAll(courseSummaries) {
+        const t = { courses: 0, classrooms: 0, rollCalls: 0, absents: 0, hours: 0, unknown: 0 };
+        for (const c of (Array.isArray(courseSummaries) ? courseSummaries : [])) {
+            if (!c || !c.classrooms) continue;
+            t.courses += 1;
+            t.classrooms += c.classrooms;
+            t.rollCalls += c.rollCalls;
+            t.absents += c.absents;
+            t.unknown += c.unknown || 0;
+        }
+        t.hours = t.absents * ATT_HOURS_PER_ABSENCE;
+        return t;
+    }
+
+    /* ---------------- 网络（只读 GET） ---------------- */
+    async function attFetchCourses() {
+        const res = await gmFetchEx(`${API_HOST}/courseapi/courses/students?keyword=&publishStatus=1&type=1&pn=1&ps=50`);
+        return attCourseListOf(res);
+    }
+    async function attFetchClassrooms(ocId, limit) {
+        const out = [];
+        /* limit <= 0 表示「全部课堂」：不设条数上限，只受 ATT_PAGE_MAX 页数限制 */
+        const want = Number(limit) > 0 ? Number(limit) : Infinity;
+        for (let pn = 1; pn <= ATT_PAGE_MAX; pn++) {
+            const url = `${API_HOST}/courseapi/wisdomClassroom/student/getClassroomList?ocId=${encodeURIComponent(ocId)}` +
+                `&status=&pageNum=${pn}&pageSize=${ATT_PAGE_SIZE}&order=0&lang=zh`;
+            const res = await gmFetchEx(url);
+            if (!apiOk(res)) throw new Error('课堂列表接口返回异常：' + (apiMessage(res) || apiRaw(res)));
+            const box = (res && (res.result || res.data)) || res || {};
+            const list = Array.isArray(box.list) ? box.list : [];
+            out.push.apply(out, list);
+            const total = attTotalOf(res);
+            if (list.length < ATT_PAGE_SIZE) break;
+            if (total && out.length >= total) break;
+            if (out.length >= want) break;
+            await attSleep(ATT_REQUEST_GAP_MS);
+        }
+        return out;
+    }
+    async function attFetchActivities(classroomId) {
+        const url = `${ATT_APP_BASE}/wisdomClassroom/student/classroomActivitys?classroomId=${encodeURIComponent(classroomId)}&pageNum=1&pageSize=999`;
+        const res = await gmFetchEx(url);
+        if (!apiOk(res)) throw new Error('课堂活动接口返回异常：' + (apiMessage(res) || apiRaw(res)));
+        return attActivityListOf(res);
+    }
+
+    /* ---------------- 扫描 ---------------- */
+    function attSetProgress(text) {
+        gAttProgress = text || '';
+        const el = document.getElementById('dgut-att-progress');
+        if (el) el.textContent = gAttProgress;
+        const st = document.getElementById('dgut-att-status');
+        if (st) st.textContent = gAttProgress;
+    }
+    async function attScan(force) {
+        if (gAttRunning) return;
+        const cfg = attCfg();
+        gAttRunning = true; gAttCancel = false; gAttError = ''; gAttHint = '';
+        const cache = attCacheRead();
+        try {
+            attSetProgress('正在读取课程列表…');
+            const courses = await attFetchCourses();
+            if (!courses.length) throw new Error('课程列表为空（可能未登录或 Token 失效）');
+            const summaries = [];
+            let ci = 0;
+            for (const c of courses) {
+                if (gAttCancel) break;
+                ci++;
+                const cid = attCourseIdOf(c);
+                const cname = attCourseNameOf(c) || ('课程 ' + cid);
+                if (!cid) continue;
+                attSetProgress(`(${ci}/${courses.length}) ${cname}：读取课堂列表…`);
+                let classrooms = [];
+                try { classrooms = await attFetchClassrooms(cid, cfg.recentClassrooms); }
+                catch (e) {
+                    summaries.push(attSummarizeCourse(cname, []));
+                    gAttHint += `${cname} 课堂列表读取失败：${(e && e.message) || e}；`;
+                    continue;
+                }
+                if (cfg.recentClassrooms > 0) classrooms = classrooms.slice(0, cfg.recentClassrooms);
+                const rows = [];
+                let ki = 0;
+                for (const cl of classrooms) {
+                    if (gAttCancel) break;
+                    ki++;
+                    const clid = attClassroomIdOf(cl);
+                    const ctitle = attClassroomTitleOf(cl) || ('课堂 ' + clid);
+                    if (!clid) continue;
+                    const cached = cache[clid];
+                    if (!force && cached && Number(cached.at) && Date.now() - Number(cached.at) < ATT_CACHE_TTL_MS) {
+                        rows.push(Object.assign({ id: clid, title: ctitle, time: attClassroomTimeOf(cl) }, cached.row));
+                        continue;
+                    }
+                    attSetProgress(`(${ci}/${courses.length}) ${cname} · 课堂 ${ki}/${classrooms.length}：${ctitle}`);
+                    let acts = [];
+                    try { acts = await attFetchActivities(clid); }
+                    catch (e) {
+                        gAttHint += `${cname}《${ctitle}》活动读取失败：${(e && e.message) || e}；`;
+                        continue;
+                    }
+                    const sum = attSummarizeClassroom(cl, acts, cfg.includePick);
+                    rows.push(sum);
+                    cache[clid] = { at: Date.now(), row: { rollCalls: sum.rollCalls, absents: sum.absents, picks: sum.picks, unknown: sum.unknown, total: sum.total, absentList: sum.absentList } };
+                    await attSleep(ATT_REQUEST_GAP_MS);
+                }
+                summaries.push(attSummarizeCourse(cname, rows));
+            }
+            gAttRows = summaries;
+            gAttAt = Date.now();
+            attCacheWrite(cache);
+            attSetProgress(gAttCancel ? '已停止统计（已保留部分结果）' : '统计完成');
+        } catch (e) {
+            gAttError = (e && e.message) || String(e);
+            attSetProgress('统计失败：' + gAttError);
+        } finally {
+            gAttRunning = false; gAttCancel = false;
+            renderAttendanceView(document.getElementById('dgut-action-container'));
+            showStatus(gAttError ? ('点名统计失败：' + gAttError) : '点名统计完成', !!gAttError);
+        }
+    }
+
+    /* ---------------- 渲染 ---------------- */
+    function attFmtTime(ts) {
+        if (!ts) return '';
+        const d = new Date(Number(ts));
+        if (isNaN(d.getTime())) return '';
+        return `${schedPad(d.getMonth() + 1)}-${schedPad(d.getDate())} ${schedPad(d.getHours())}:${schedPad(d.getMinutes())}`;
+    }
+    function renderAttendanceView(ac) {
+        if (!ac) return;
+        const cfg = attCfg();
+        const rows = Array.isArray(gAttRows) ? gAttRows : [];
+        const total = attSummarizeAll(rows);
+        ac.innerHTML = actionHeader(ACTION_TITLES.attendance,
+            '只读统计：按课程统计课堂数、点名次数、缺勤次数与缺勤课时（一次缺勤 = ' + ATT_HOURS_PER_ABSENCE + ' 课时）') + `
+            <div class="dgut-card dgut-card--tight">
+                <div class="dgut-row dgut-row--mb">
+                    <span class="dgut-label">统计范围
+                        <select id="dgut-att-scope" class="dgut-input" style="width:120px;padding:4px 6px;">
+                            <option value="10"${cfg.recentClassrooms === 10 ? ' selected' : ''}>最近 10 个课堂</option>
+                            <option value="20"${cfg.recentClassrooms === 20 ? ' selected' : ''}>最近 20 个课堂</option>
+                            <option value="30"${cfg.recentClassrooms === 30 ? ' selected' : ''}>最近 30 个课堂</option>
+                            <option value="60"${cfg.recentClassrooms === 60 ? ' selected' : ''}>最近 60 个课堂</option>
+                            <option value="0"${cfg.recentClassrooms === 0 ? ' selected' : ''}>全部课堂（较慢）</option>
+                        </select>
+                    </span>
+                    <label class="dgut-label"><input type="checkbox" id="dgut-att-pick" ${cfg.includePick ? 'checked' : ''}> 把「选人」也计入点名</label>
+                    <button id="dgut-att-run" class="dgut-btn dgut-btn-primary"${gAttRunning ? ' disabled' : ''}>${icons.refresh} ${gAttRunning ? '统计中…' : '开始统计'}</button>
+                    <button id="dgut-att-stop" class="dgut-btn"${gAttRunning ? '' : ' disabled'}>停止</button>
+                    <button id="dgut-att-export" class="dgut-btn"${rows.length ? '' : ' disabled'}>${icons.export} 导出 CSV</button>
+                </div>
+                <div id="dgut-att-status" style="font-size:12px;color:var(--dgut-on-surface-variant);min-width:0;word-break:break-all;">${escapeHtml(gAttProgress || (gAttAt ? '统计于 ' + attFmtTime(gAttAt) : '尚未统计'))}</div>
+                ${gAttError ? `<div class="dgut-hint dgut-hint--warn" style="margin-top:8px;">${escapeHtml(gAttError)}</div>` : ''}
+                ${gAttHint ? `<div class="dgut-hint dgut-hint--warn" style="margin-top:8px;">${escapeHtml(gAttHint)}</div>` : ''}
+            </div>
+            <div class="dgut-card dgut-card--tight">
+                <div class="dgut-section-title">总览</div>
+                <div class="dgut-row" style="gap:16px;font-size:13px;">
+                    <span>课程 <b>${total.courses}</b> 门</span>
+                    <span>课堂 <b>${total.classrooms}</b> 个</span>
+                    <span>点名 <b>${total.rollCalls}</b> 次</span>
+                    <span>缺勤 <b style="color:var(--dgut-error);">${total.absents}</b> 次</span>
+                    <span>缺勤课时 <b style="color:var(--dgut-error);">${total.hours}</b>（每次 ${ATT_HOURS_PER_ABSENCE} 课时）</span>
+                    ${total.unknown ? `<span style="color:var(--dgut-warn);">状态异常 ${total.unknown} 个</span>` : ''}
+                </div>
+            </div>
+            <div class="dgut-card dgut-card--tight">
+                <div class="dgut-section-title">分课程明细</div>
+                ${rows.length ? `<div style="overflow-x:auto;">
+                    <table class="dgut-att-table">
+                        <thead><tr>
+                            <th style="text-align:left;">课程</th><th>课堂数</th><th>点名次数</th><th>缺勤次数</th><th>缺勤课时</th><th>缺勤率</th>
+                        </tr></thead>
+                        <tbody>
+                        ${rows.map(c => {
+                            const rate = c.rollCalls ? (c.absents / c.rollCalls * 100) : 0;
+                            return `<tr>
+                                <td style="text-align:left;">${escapeHtml(c.courseName)}</td>
+                                <td>${c.classrooms}</td>
+                                <td>${c.rollCalls}</td>
+                                <td style="color:${c.absents ? 'var(--dgut-error)' : 'inherit'};font-weight:${c.absents ? '700' : '400'};">${c.absents}</td>
+                                <td style="color:${c.absents ? 'var(--dgut-error)' : 'inherit'};font-weight:${c.absents ? '700' : '400'};">${c.hours}</td>
+                                <td>${c.rollCalls ? rate.toFixed(1) + '%' : '-'}</td>
+                            </tr>
+                            ${c.absents ? `<tr class="dgut-att-detail"><td colspan="6">
+                                <div style="font-size:11px;color:var(--dgut-on-surface-variant);line-height:1.7;">
+                                ${c.rows.filter(r => r.absents).map(r => `缺勤 ${r.absents} 次 · ${escapeHtml(r.time || '')} ${escapeHtml(r.title)}（${r.absentList.map(x => escapeHtml(x.kind)).join('、') || '点名'}）`).join('<br>')}
+                                </div>
+                            </td></tr>` : ''}`;
+                        }).join('')}
+                        </tbody>
+                    </table>
+                </div>` : `<div style="text-align:center;color:var(--dgut-on-surface-variant);padding:18px 8px;font-size:13px;">点「开始统计」后在这里看到分课程的点名与缺勤统计。</div>`}
+            </div>
+            <div class="dgut-hint">
+                统计口径：点名 = 课堂里的签到（二维码 / 数字码 / 一键签到）；「选人」默认不计入，可在上方勾选。
+                已结束且状态为「未签到」的才算缺勤，进行中的点名不会算缺勤。
+                数据全部来自只读接口，逐条低频请求；结果按课堂缓存 ${Math.round(ATT_CACHE_TTL_MS / 3600000)} 小时，勾选「开始统计」可强制重扫。
+            </div>`;
+        const runBtn = ac.querySelector('#dgut-att-run');
+        if (runBtn) runBtn.onclick = () => { gAttAt = 0; attScan(true); };
+        const stopBtn = ac.querySelector('#dgut-att-stop');
+        if (stopBtn) stopBtn.onclick = () => { gAttCancel = true; attSetProgress('正在停止…'); };
+        const scope = ac.querySelector('#dgut-att-scope');
+        if (scope) scope.onchange = () => attSaveCfg({ recentClassrooms: Number(scope.value) || 0 });
+        const pick = ac.querySelector('#dgut-att-pick');
+        if (pick) pick.onchange = () => { attSaveCfg({ includePick: !!pick.checked }); if (rows.length) attScan(true); };
+        const exp = ac.querySelector('#dgut-att-export');
+        if (exp) exp.onclick = () => attExportCsv(rows, total);
+    }
+    function attExportCsv(rows, total) {
+        const lines = ['课程,课堂数,点名次数,缺勤次数,缺勤课时,缺勤率'];
+        for (const c of (rows || [])) {
+            const rate = c.rollCalls ? (c.absents / c.rollCalls * 100).toFixed(1) + '%' : '-';
+            lines.push([c.courseName, c.classrooms, c.rollCalls, c.absents, c.hours, rate].map(v => `"${String(v).replace(/"/g, '""')}"`).join(','));
+        }
+        lines.push(['合计', total.classrooms, total.rollCalls, total.absents, total.hours, total.rollCalls ? (total.absents / total.rollCalls * 100).toFixed(1) + '%' : '-'].join(','));
+        const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = '点名缺勤统计.csv';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+        showStatus('已导出 CSV');
+    }    /* ============================================================
      * 作业互评
      * ============================================================ */
     function peerRecords() { return GM_getValue(PEER_KEY, []) || []; }
@@ -4888,6 +5294,7 @@ self.onmessage = function (e) {
     let gActionName = null;
     const ACTION_TITLES = {
         schedule: '近七天日程',
+        attendance: '课堂点名统计',
         course: '优学院刷课助手',
         peer: '作业互评记录',
         read: '求是读书',
@@ -4932,6 +5339,7 @@ self.onmessage = function (e) {
         if (name !== 'read' && typeof rdStopViewTimer === 'function') { try { rdStopViewTimer(); } catch (e) {} }
         switch (name) {
             case 'schedule': renderScheduleView(ac); break;
+            case 'attendance': renderAttendanceView(ac); break;
             case 'course': renderCourseView(ac); break;
             case 'peer': renderPeerView(ac); break;
             case 'read': renderReadView(ac); break;
@@ -5253,7 +5661,7 @@ self.onmessage = function (e) {
     /* 必须与 00-userscript-header.js 的 @version 保持一致；
        之前它硬编码成 v5.7.1 一路没改，导致详情页显示的版本号是错的，
        排查问题时会把所有人误导。npm run test:logic 有断言强制两者一致。 */
-    const ABOUT_VERSION = 'v5.14.0';
+    const ABOUT_VERSION = 'v5.15.0';
     const GITHUB_URL = 'https://github.com/BrocadeHutHost/DGUT-ULearningTakeQuizzesAssistant';
 
     /* ------------------------------------------------------------------
@@ -5692,6 +6100,7 @@ self.onmessage = function (e) {
                 <div id="dgut-sidebar">
                     <div class="dgut-nav-label">优学院</div>
                     <button class="dgut-nav" data-action="schedule">${icons.calendar} 近七天日程</button>
+                    <button class="dgut-nav" data-action="attendance">${icons.list} 点名统计</button>
                     <button class="dgut-nav" data-action="course">${icons.course} 刷课助手</button>
                     <button class="dgut-nav" data-action="peer">${icons.peer} 作业互评</button>
                     <button class="dgut-nav" data-action="read">${icons.read} 求是读书</button>
