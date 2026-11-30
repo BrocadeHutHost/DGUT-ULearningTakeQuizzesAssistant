@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         优学院助手 + 文档工具（日程/刷课/互评/读书 + MD转Word·PDF + 电子签名）
 // @namespace    https://github.com/BrocadeHutHost
-// @version      5.15.6
+// @version      5.15.7
 // @description  优学院近七天日程（只读活动日历）+ 刷课助手(倍速守卫/自动答题/题库) + 作业互评面板 + 求是读书 + 外观设置 + Markdown 转 Word/PDF(直出下载) + Word 转 PDF + 图片工具 + 手绘电子签名。（已移除课程签到功能，请诚信签到打卡）
 // @author       BrocadeHutHost
 // @match        *://*/*
@@ -2978,10 +2978,12 @@
      *   课堂活动  {app}/wisdomClassroom/student/classroomActivitys?classroomId=&pageNum=&pageSize=
      *   其中 {app} = https://application.dgut.edu.cn/classroomapi（与签到模块同一个域）。
      *
-     * 判定规则（与站点前端的字段一致，见 AGENTS.md 7.15）：
+     * 判定规则（2026-11 用真实返回核对过，见 AGENTS.md 7.15 / 7.21）：
      *   · 点名活动 = relationType === 1（二维码签到 / 数字码签到 / 一键签到都算一次点名）；
-     *   · scoreType === 0 是「选人」（互动，不是考勤），默认不计入点名，可在界面勾选计入；
-     *   · status === 0 且活动已结束（state !== 1）→ 缺勤；status 非 0 → 出勤；
+     *   · scoreType === 0 是「选人」（互动，不是考勤），默认不计入点名；
+     *   · **status 是活动状态**（0=进行中 1=未开始 2=已结束），
+     *     **state 是考勤结果**（0=缺勤 1=签到成功 2=已到 3=迟到 4=早退 5=病假 6=事假）；
+     *   · 「点名 + 活动已结束 + 考勤=缺勤」才算一次缺勤；
      *   · 缺勤课时按「一次点名缺勤 = 2 课时」折算（ATT_HOURS_PER_ABSENCE）。
      *
      * 只做统计，不提交任何东西；被判定的「状态异常」会单独计数并在界面提示，
@@ -3094,28 +3096,43 @@
         return isFinite(n) ? n : 0;
     }
     /**
-     * 归类一个课堂活动（纯函数）：
-     *   { kind: 'rollcall' | 'pick' | 'other', ongoing, ended, signed, absent, unknown }
+     * 归类一个课堂活动（纯函数）。字段含义以站点自身代码为准（2026-11 用真实数据核对）：
+     *
+     *   `status` = **活动状态**（课堂列表的 statusMap）：0=进行中 1=未开始 2=已结束
+     *   `state`  = **考勤结果**（courseClassroomController 的 callMap，学生端课堂报告同一套）：
+     *              0=缺勤 1=签到成功 2=已到 3=迟到 4=早退 5=病假 6=事假
+     *
+     * v5.15.6 之前把两者弄反（用 state 当活动状态、status 当考勤），于是
+     * 「已结束(status=2) + 缺勤(state=0)」这种真实缺勤被算成「已到」，这就是一直漏统计的原因。
+     *
+     * 返回 { kind, ongoing, ended, signed, absent, unknown, state, status, scoreType }
      *   · rollcall = relationType === 1（签到/点名）
-     *   · pick     = relationType === 1 且 scoreType === 0（选人，站点把它归在签到类，但属互动）
-     *   · signed   = status 是有限数且不等于 0
-     *   · absent   = 点名 + 已结束 + status === 0
-     *   · unknown  = 点名但 status 不是数字（接口字段可能变了）
+     *   · pick     = relationType === 1 且 scoreType === 0（选人，属互动，默认不计入点名）
+     *   · absent   = 点名 + 活动已结束 + 考勤结果为「缺勤」
+     *   · unknown  = 点名但考勤结果读不出来（字段变更时能立刻发现）
      */
     function attActivityInfo(a) {
         const rt = Number(a && a.relationType);
         const st = Number(a && a.scoreType);
-        const state = Number(a && a.state);
-        const status = Number(a && a.status);
+        const state = Number(a && a.state);        // 考勤结果
+        const status = Number(a && a.status);      // 活动状态
         const isAtt = rt === 1;
         const kind = !isAtt ? 'other' : (st === 0 ? 'pick' : 'rollcall');
-        const ongoing = state === 1;
-        const ended = !ongoing;
-        const statusKnown = Number.isFinite(status);
-        const signed = statusKnown && status !== 0;
-        const absent = kind === 'rollcall' && ended && statusKnown && status === 0;
-        const unknown = isAtt && !statusKnown;
-        return { kind, ongoing: ongoing, ended: ended, signed: signed, absent: absent, unknown: unknown, status: status, scoreType: st, state: state };
+        const stateKnown = Number.isFinite(state) && a && a.state !== null && a.state !== '' && a.state !== undefined;
+        /* 活动是否已结束：优先看 status===2；拿不到 status 时用 beginTime 粗略判断（10 分钟前开始视为已结束） */
+        let ended = status === 2;
+        if (!Number.isFinite(status) || status < 0) {
+            const bt = Number(a && (a.beginTime || a.startTime));
+            if (isFinite(bt) && bt > 0) {
+                const ts = bt < 100000000000 ? bt * 1000 : bt;
+                ended = Date.now() - ts > 10 * 60 * 1000;
+            }
+        }
+        const ongoing = status === 0;
+        const absent = kind === 'rollcall' && ended && stateKnown && state === 0;
+        const signed = kind === 'rollcall' && stateKnown && state !== 0;
+        const unknown = isAtt && !stateKnown;
+        return { kind: kind, ongoing: ongoing, ended: ended, signed: signed, absent: absent, unknown: unknown, state: state, status: status, scoreType: st };
     }
     /** 一次「点名」的类型文字（与站点 i18n 对齐） */
     function attKindText(a) {
@@ -5951,7 +5968,7 @@ self.onmessage = function (e) {
     /* 必须与 00-userscript-header.js 的 @version 保持一致；
        之前它硬编码成 v5.7.1 一路没改，导致详情页显示的版本号是错的，
        排查问题时会把所有人误导。npm run test:logic 有断言强制两者一致。 */
-    const ABOUT_VERSION = 'v5.15.6';
+    const ABOUT_VERSION = 'v5.15.7';
     const GITHUB_URL = 'https://github.com/BrocadeHutHost/DGUT-ULearningTakeQuizzesAssistant';
 
     /* ------------------------------------------------------------------
