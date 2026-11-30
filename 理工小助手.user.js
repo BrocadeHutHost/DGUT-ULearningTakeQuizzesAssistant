@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         优学院助手 + 文档工具（日程/刷课/互评/读书 + MD转Word·PDF + 电子签名）
 // @namespace    https://github.com/BrocadeHutHost
-// @version      5.15.5
+// @version      5.15.6
 // @description  优学院近七天日程（只读活动日历）+ 刷课助手(倍速守卫/自动答题/题库) + 作业互评面板 + 求是读书 + 外观设置 + Markdown 转 Word/PDF(直出下载) + Word 转 PDF + 图片工具 + 手绘电子签名。（已移除课程签到功能，请诚信签到打卡）
 // @author       BrocadeHutHost
 // @match        *://*/*
@@ -3270,6 +3270,22 @@
         return keys.map(k => k + '×' + hist[k]).join(' · ');
     }
 
+    /** 这堂课是不是「今天」的（今天的数据会变，不能走缓存） */
+    function attIsTodayClassroom(cl) {
+        const now = new Date();
+        const today = schedDateStr(now);                       // YYYY-MM-DD
+        const md = `${schedPad(now.getMonth() + 1)}-${schedPad(now.getDate())}`;  // MM-DD
+        const text = String(attClassroomTitleOf(cl) || '') + ' ' + String(attClassroomTimeOf(cl) || '');
+        if (text.indexOf(today) >= 0 || text.indexOf(md) >= 0) return true;
+        /* 有些列表项带时间戳，今天内的也当今天 */
+        const ts = Number(cl && (cl.beginTime || cl.startTime || cl.createTime));
+        if (isFinite(ts) && ts > 0) {
+            const d = new Date(ts < 100000000000 ? ts * 1000 : ts);
+            if (schedDateStr(d) === today) return true;
+        }
+        return false;
+    }
+
     /* ---------------- 网络（只读 GET） ---------------- */
     async function attFetchCourses() {
         const res = await gmFetchEx(`${API_HOST}/courseapi/courses/students?keyword=&publishStatus=1&type=1&pn=1&ps=50`);
@@ -3427,7 +3443,12 @@
                     const ctitle = attClassroomTitleOf(cl) || ('课堂 ' + clid);
                     if (!clid) continue;
                     const cached = cache[clid];
-                    if (!force && cached && Number(cached.at) && Date.now() - Number(cached.at) < ATT_CACHE_TTL_MS) {
+                    /* 今天的课堂永不使用缓存：今天早上刚发起的点名/刚结束的课堂，
+                       数据会变；用缓存会一直显示「0 缺勤」（v5.15.6 修的就是这个）。 */
+                    const fresh = cached && Number(cached.at) && Date.now() - Number(cached.at) < ATT_CACHE_TTL_MS;
+                    /* 今天写进缓存的行也不复用：今天刚发起/刚结束的点名，数据还会变 */
+                    const cacheSameDay = fresh && new Date(Number(cached.at)).toDateString() === new Date().toDateString();
+                    if (!force && fresh && !cacheSameDay && !attIsTodayClassroom(cl)) {
                         rows.push(Object.assign({ id: clid, title: ctitle, time: attClassroomTimeOf(cl) }, cached.row));
                         continue;
                     }
@@ -3505,6 +3526,12 @@
                         lines.push(`✔ 在《${attCourseNameOf(c)}》(${cid}) 的 ${cls.length} 个课堂里找到：` + JSON.stringify(hit));
                     } else {
                         lines.push(`· 《${attCourseNameOf(c)}》(${cid})：${cls.length} 个课堂，无此课堂`);
+                    }
+                    /* 顺带列出「今天的课堂」：用来确认今天刚结束的那堂有没有进列表 */
+                    const today = cls.filter(attIsTodayClassroom);
+                    if (today.length) {
+                        lines.push(`  ↳ 《${attCourseNameOf(c)}》今天的课堂 ${today.length} 个：` +
+                            today.map(x => `#${attClassroomIdOf(x)} ${attClassroomTitleOf(x)} ${attClassroomTimeOf(x)}`).join(' | '));
                     }
                 } catch (e) { lines.push(`· 《${attCourseNameOf(c)}》(${cid}) 课堂列表失败：${(e && e.message) || e}`); }
                 await attSleep(ATT_REQUEST_GAP_MS);
@@ -5924,7 +5951,7 @@ self.onmessage = function (e) {
     /* 必须与 00-userscript-header.js 的 @version 保持一致；
        之前它硬编码成 v5.7.1 一路没改，导致详情页显示的版本号是错的，
        排查问题时会把所有人误导。npm run test:logic 有断言强制两者一致。 */
-    const ABOUT_VERSION = 'v5.15.5';
+    const ABOUT_VERSION = 'v5.15.6';
     const GITHUB_URL = 'https://github.com/BrocadeHutHost/DGUT-ULearningTakeQuizzesAssistant';
 
     /* ------------------------------------------------------------------
