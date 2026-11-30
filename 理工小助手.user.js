@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         优学院助手 + 文档工具（日程/刷课/互评/读书 + MD转Word·PDF + 电子签名）
 // @namespace    https://github.com/BrocadeHutHost
-// @version      5.15.4
+// @version      5.15.5
 // @description  优学院近七天日程（只读活动日历）+ 刷课助手(倍速守卫/自动答题/题库) + 作业互评面板 + 求是读书 + 外观设置 + Markdown 转 Word/PDF(直出下载) + Word 转 PDF + 图片工具 + 手绘电子签名。（已移除课程签到功能，请诚信签到打卡）
 // @author       BrocadeHutHost
 // @match        *://*/*
@@ -3276,11 +3276,18 @@
         return attCourseListOf(res);
     }
     async function attFetchClassrooms(ocId, limit) {
-        /* 课堂列表的 status 过滤在站点上是「全部/进行中/已结束」；为防某些课堂只在
-           某个过滤值下才返回，这里把「全部」与「已结束(2)」各取一遍再按 id 去重。 */
         const want = Number(limit) > 0 ? Number(limit) : Infinity;
         const seen = new Set();
         const out = [];
+        const push = (c) => {
+            const id = attClassroomIdOf(c);
+            if (id && seen.has(id)) return 0;
+            if (id) seen.add(id);
+            out.push(c);
+            return 1;
+        };
+        /* ① 课堂列表：status 过滤是「全部(-1)/进行中(0)/未开始(1)/已结束(2)」，
+           为防某些课堂只在某个过滤值下才返回，把「全部」与「已结束」各取一遍。 */
         for (const status of ['', '2']) {
             let got = 0;
             for (let pn = 1; pn <= ATT_PAGE_MAX; pn++) {
@@ -3291,13 +3298,7 @@
                 const box = (res && (res.result || res.data)) || res || {};
                 const list = Array.isArray(box.list) ? box.list : [];
                 if (!list.length) break;                    // 没有更多了
-                for (const c of list) {
-                    const id = attClassroomIdOf(c);
-                    if (id && seen.has(id)) continue;
-                    if (id) seen.add(id);
-                    out.push(c);
-                    got += 1;
-                }
+                for (const c of list) got += push(c) ? 1 : 0;
                 const total = attTotalOf(res);
                 /* 不能按「本页不足 pageSize」判断结束：服务端可能把 pageSize 压到比我们请求的更小，
                    那样第一页就会被误判成最后一页（v5.15.0 因此漏掉过早期课堂）。以 total 为准。 */
@@ -3307,6 +3308,25 @@
             }
             if (out.length >= want) break;
         }
+        /* ② classActivity/stu：站点「课程 → 课堂」学生视图用的就是这个接口
+              （Course.getClassroomList → /classActivity/stu/<ocId>/<type>?pn&ps），
+              它把历史课堂（含已结束）也列出来；只查 wisdomClassroom 会漏掉已结束的课堂。 */
+        try {
+            let got = 0;
+            for (let pn = 1; pn <= ATT_PAGE_MAX; pn++) {
+                const url = `${API_HOST}/courseapi/classActivity/stu/${encodeURIComponent(ocId)}/-1?pn=${pn}&ps=${ATT_PAGE_SIZE}`;
+                const res = await gmFetchEx(url);
+                if (!apiOk(res)) break;
+                const box = (res && (res.result || res.data)) || res || {};
+                const list = Array.isArray(box.list) ? box.list : [];
+                if (!list.length) break;
+                for (const c of list) got += push(c) ? 1 : 0;
+                const total = attTotalOf(res);
+                if (total && got >= total) break;
+                if (out.length >= want) break;
+                await attSleep(ATT_REQUEST_GAP_MS);
+            }
+        } catch (e) { /* 这个接口失败不影响已有结果，主列表仍可用 */ }
         return out;
     }
     async function attFetchActivities(classroomId) {
@@ -5904,7 +5924,7 @@ self.onmessage = function (e) {
     /* 必须与 00-userscript-header.js 的 @version 保持一致；
        之前它硬编码成 v5.7.1 一路没改，导致详情页显示的版本号是错的，
        排查问题时会把所有人误导。npm run test:logic 有断言强制两者一致。 */
-    const ABOUT_VERSION = 'v5.15.4';
+    const ABOUT_VERSION = 'v5.15.5';
     const GITHUB_URL = 'https://github.com/BrocadeHutHost/DGUT-ULearningTakeQuizzesAssistant';
 
     /* ------------------------------------------------------------------
