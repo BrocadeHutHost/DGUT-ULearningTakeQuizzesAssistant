@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         优学院助手 + 文档工具（日程/刷课/互评/读书 + MD转Word·PDF + 电子签名）
 // @namespace    https://github.com/BrocadeHutHost
-// @version      5.15.1
+// @version      5.15.2
 // @description  优学院近七天日程（只读活动日历）+ 刷课助手(倍速守卫/自动答题/题库) + 作业互评面板 + 求是读书 + 外观设置 + Markdown 转 Word/PDF(直出下载) + Word 转 PDF + 图片工具 + 手绘电子签名。（已移除课程签到功能，请诚信签到打卡）
 // @author       BrocadeHutHost
 // @match        *://*/*
@@ -2988,6 +2988,8 @@
      * 免得接口字段变化时又出现「静默显示 0」这类问题。
      * ============================================================ */
     const ATT_APP_BASE = 'https://application.dgut.edu.cn/classroomapi';
+    /* 两个入口都反代了 /classroomapi（实测未知路径都回 404、真路径回 401），互为兜底 */
+    const ATT_APP_BASES = [ATT_APP_BASE, API_HOST + '/classroomapi'];
     const ATT_CFG_KEY = 'dgut_attendance_cfg';
     const ATT_CACHE_KEY = 'dgut_attendance_cache_v2';   // v2：改用课堂报告口径，旧的 v1 缓存作废
     const ATT_RESULT_KEY = 'dgut_attendance_result_v2';
@@ -3260,13 +3262,51 @@
     }
     /** 学生端课堂报告（主数据源）：每堂课的点名考勤结果都在这里 */
     async function attFetchClassroomReport(classroomId) {
-        const url = `${ATT_APP_BASE}/wisdomClassroom/student/scoreDetailForClassroom?type=2&classroomId=${encodeURIComponent(classroomId)}`;
-        const res = await gmFetchEx(url);
-        if (!apiOk(res)) throw new Error('课堂报告接口返回异常：' + (apiMessage(res) || apiRaw(res)));
-        const box = (res && (res.result || res.data)) || res || {};
-        const ph = box.classroomPharses || {};
-        const list = Array.isArray(ph.list) ? ph.list : (Array.isArray(box.list) ? box.list : []);
-        return list;
+        const path = `/wisdomClassroom/student/scoreDetailForClassroom?type=2&classroomId=${encodeURIComponent(classroomId)}`;
+        let lastErr = null;
+        for (const base of ATT_APP_BASES) {
+            try {
+                const res = await gmFetchEx(base + path);
+                if (!apiOk(res)) { lastErr = new Error('课堂报告接口返回异常：' + (apiMessage(res) || apiRaw(res))); continue; }
+                const box = (res && (res.result || res.data)) || res || {};
+                const ph = box.classroomPharses || {};
+                const list = Array.isArray(ph.list) ? ph.list : (Array.isArray(box.list) ? box.list : []);
+                return list;
+            } catch (e) { lastErr = e; }
+        }
+        throw lastErr || new Error('课堂报告接口不可用');
+    }
+    /** 课堂活动（备用数据源，也走两个入口） */
+    async function attFetchActivitiesAny(classroomId) {
+        const path = `/wisdomClassroom/student/classroomActivitys?classroomId=${encodeURIComponent(classroomId)}&pageNum=1&pageSize=999`;
+        let lastErr = null;
+        for (const base of ATT_APP_BASES) {
+            try {
+                const res = await gmFetchEx(base + path);
+                if (!apiOk(res)) { lastErr = new Error('课堂活动接口返回异常：' + (apiMessage(res) || apiRaw(res))); continue; }
+                return attActivityListOf(res);
+            } catch (e) { lastErr = e; }
+        }
+        throw lastErr || new Error('课堂活动接口不可用');
+    }
+    /**
+     * 合并两个数据源的结论（纯函数）。
+     * 站点同一件事有两套表示，任一方能判出缺勤就应计入（取较大值），避免因为
+     * 某个接口少返回/字段含义不同而把真实缺勤吞掉。
+     */
+    function attMergeSources(a, b) {
+        const x = a || {}, y = b || {};
+        const pick = (k) => Math.max(Number(x[k]) || 0, Number(y[k]) || 0);
+        const out = {
+            rollCalls: pick('rollCalls'),
+            absents: pick('absents'),
+            picks: pick('picks'),
+            unknown: Math.max(Number(x.unknown) || 0, Number(y.unknown) || 0),
+            total: Math.max(Number(x.total) || 0, Number(y.total) || 0),
+            absentList: (Array.isArray(x.absentList) && x.absentList.length ? x.absentList : (Array.isArray(y.absentList) ? y.absentList : [])),
+            source: (x.source && y.source) ? 'report+activity' : (x.source || y.source || ''),
+        };
+        return out;
     }
 
     /* ---------------- 扫描 ---------------- */
@@ -3317,25 +3357,17 @@
                         continue;
                     }
                     attSetProgress(`(${ci}/${courses.length}) ${cname} · 课堂 ${ki}/${classrooms.length}：${ctitle}`);
-                    /* 主数据源：课堂报告（考勤结果）。失败才退回课堂活动接口。
-                       两者对 state 的含义不同，退回时只统计「已结束且未签到」，并标注 fallback。 */
-                    let sum = null;
-                    try {
-                        const phrases = await attFetchClassroomReport(clid);
-                        sum = attSummarizeReport(cl, phrases);
-                        if (!sum.total) sum = null;      // 报告为空也视为拿不到，交给备用源
-                    } catch (e) {
-                        if (!gAttHint) gAttHint = '部分课堂报告读取失败，已改用课堂活动数据兜底（口径可能不同）：';
+                    /* 先读课堂报告（考勤结果最权威）；若报告里一个点名都没读到，
+                       再读课堂活动并用两者较大值合并——任何一个源判出缺勤都不会被吞掉。 */
+                    let rep = null, act = null;
+                    try { rep = attSummarizeReport(cl, await attFetchClassroomReport(clid)); } catch (e) { rep = null; }
+                    if (!rep || !rep.rollCalls) {
+                        try { act = attSummarizeClassroom(cl, await attFetchActivitiesAny(clid), cfg.includePick); act.source = 'activity'; } catch (e) { act = null; }
                     }
+                    const sum = (rep && act) ? attMergeSources(rep, act) : (rep || act);
                     if (!sum) {
-                        let acts = [];
-                        try { acts = await attFetchActivities(clid); }
-                        catch (e) {
-                            gAttHint += `${cname}《${ctitle}》课堂数据读取失败：${(e && e.message) || e}；`;
-                            continue;
-                        }
-                        sum = attSummarizeClassroom(cl, acts, cfg.includePick);
-                        sum.source = 'activity';
+                        gAttHint += `${cname}《${ctitle}》课堂数据读取失败（报告与活动接口都没拿到）；`;
+                        continue;
                     }
                     rows.push(sum);
                     cache[clid] = { at: Date.now(), row: { rollCalls: sum.rollCalls, absents: sum.absents, picks: sum.picks, unknown: sum.unknown, total: sum.total, absentList: sum.absentList, source: sum.source } };
@@ -3358,6 +3390,32 @@
         }
     }
 
+    /* ---------------- 诊断（现场排查用：把某堂课两个接口的原始返回摊出来） ---------------- */
+    async function attRunDiag(ac) {
+        const idEl = ac.querySelector('#dgut-att-diag-id');
+        const outEl = ac.querySelector('#dgut-att-diag-out');
+        if (!outEl) return;
+        const clid = (idEl && idEl.value || '').trim() || (gAttRows && gAttRows[0] && gAttRows[0].rows && gAttRows[0].rows[0] && gAttRows[0].rows[0].id) || '';
+        if (!clid) { outEl.value = '请先填 classroomId'; return; }
+        outEl.value = '诊断中…';
+        const lines = ['classroomId=' + clid];
+        try {
+            const rep = await attFetchClassroomReport(clid);
+            lines.push('--- 课堂报告（scoreDetailForClassroom）共 ' + rep.length + ' 项 ---');
+            lines.push(JSON.stringify(rep.slice(0, 60), null, 1));
+            const summ = attSummarizeReport({}, rep);
+            lines.push('→ 汇总：点名 ' + summ.rollCalls + ' · 缺勤 ' + summ.absents + ' · 异常 ' + summ.unknown);
+        } catch (e) { lines.push('--- 课堂报告失败：' + ((e && e.message) || e)); }
+        try {
+            const acts = await attFetchActivitiesAny(clid);
+            lines.push('--- 课堂活动（classroomActivitys）共 ' + acts.length + ' 项 ---');
+            lines.push(JSON.stringify(acts.slice(0, 60), null, 1));
+            const s2 = attSummarizeClassroom({}, acts, false);
+            lines.push('→ 汇总：点名 ' + s2.rollCalls + ' · 缺勤 ' + s2.absents + ' · 异常 ' + s2.unknown);
+        } catch (e) { lines.push('--- 课堂活动失败：' + ((e && e.message) || e)); }
+        outEl.value = lines.join('\n').slice(0, 60000);
+    }
+
     /* ---------------- 渲染 ---------------- */
     function attFmtTime(ts) {
         if (!ts) return '';
@@ -3372,8 +3430,7 @@
         const cfg = attCfg();
         const rows = Array.isArray(gAttRows) ? gAttRows : [];
         const total = attSummarizeAll(rows);
-        ac.innerHTML = actionHeader(ACTION_TITLES.attendance,
-            '只读统计：按课程统计课堂数、点名次数、缺勤次数与缺勤课时（一次缺勤 = ' + ATT_HOURS_PER_ABSENCE + ' 课时）') + `
+        ac.innerHTML = actionHeader(ACTION_TITLES.attendance) + `
             <div class="dgut-card dgut-card--tight">
                 <div class="dgut-row dgut-row--mb">
                     <span class="dgut-label">统计范围
@@ -3387,6 +3444,7 @@
                     </span>
                     <button id="dgut-att-run" class="dgut-btn dgut-btn-primary"${gAttRunning ? ' disabled' : ''}>${icons.refresh} ${gAttRunning ? '统计中…' : '更新统计'}</button>
                     <button id="dgut-att-refresh-all" class="dgut-btn"${gAttRunning ? ' disabled' : ''}>强制重扫</button>
+                    <button id="dgut-att-diag" class="dgut-btn">诊断</button>
                     <button id="dgut-att-stop" class="dgut-btn"${gAttRunning ? '' : ' disabled'}>停止</button>
                     <button id="dgut-att-export" class="dgut-btn"${rows.length ? '' : ' disabled'}>${icons.export} 导出 CSV</button>
                 </div>
@@ -3433,11 +3491,27 @@
                     </table>
                 </div>` : `<div style="text-align:center;color:var(--dgut-on-surface-variant);padding:18px 8px;font-size:13px;">点「开始统计」后在这里看到分课程的点名与缺勤统计。</div>`}
             </div>
-            <div class="dgut-hint">
-                统计口径：点名 = 课堂报告里的点名活动；考勤状态 0=缺勤、1/2=已到、3=迟到、4=早退、5=病假、6=事假，
-                只有「缺勤」计入缺勤次数（迟到/早退/请假都不算缺勤）。一次缺勤按 ${ATT_HOURS_PER_ABSENCE} 课时折算。
-                数据来自学生端课堂报告与只读接口，逐条低频请求；结果保存在本地并直接复用，想刷新时再点「开始统计」。
+            <div class="dgut-hint" id="dgut-att-diag-box" style="display:none;">
+                <div style="font-size:12px;margin-bottom:6px;">诊断：把你怀疑漏统计的那堂课的 classroomId 贴进下面的框，点「诊断」，把输出复制给作者。</div>
+                <div class="dgut-row" style="margin-bottom:6px;">
+                    <input id="dgut-att-diag-id" class="dgut-input" placeholder="classroomId，例如 438921" style="width:200px;padding:4px 6px;">
+                    <button id="dgut-att-diag-run" class="dgut-btn">诊断</button>
+                    <button id="dgut-att-diag-copy" class="dgut-btn">复制输出</button>
+                </div>
+                <textarea id="dgut-att-diag-out" readonly style="width:100%;height:160px;font-size:11px;font-family:Consolas,monospace;background:var(--dgut-surface-2);color:var(--dgut-on-surface);border:1px solid var(--dgut-outline-variant);border-radius:8px;padding:6px;box-sizing:border-box;"></textarea>
             </div>`;
+        const diagBtn = ac.querySelector('#dgut-att-diag');
+        if (diagBtn) diagBtn.onclick = () => {
+            const box = ac.querySelector('#dgut-att-diag-box');
+            if (box) box.style.display = box.style.display === 'none' ? 'block' : 'none';
+        };
+        const diagRun = ac.querySelector('#dgut-att-diag-run');
+        if (diagRun) diagRun.onclick = () => attRunDiag(ac);
+        const diagCopy = ac.querySelector('#dgut-att-diag-copy');
+        if (diagCopy) diagCopy.onclick = () => {
+            const t = ac.querySelector('#dgut-att-diag-out');
+            if (t) { t.select(); try { document.execCommand('copy'); showStatus('已复制诊断输出'); } catch (e) {} }
+        };
         const runBtn = ac.querySelector('#dgut-att-run');
         /* 默认增量：已有缓存的课堂直接复用，只补扫新课堂 */
         if (runBtn) runBtn.onclick = () => attScan(false);
@@ -5750,7 +5824,7 @@ self.onmessage = function (e) {
     /* 必须与 00-userscript-header.js 的 @version 保持一致；
        之前它硬编码成 v5.7.1 一路没改，导致详情页显示的版本号是错的，
        排查问题时会把所有人误导。npm run test:logic 有断言强制两者一致。 */
-    const ABOUT_VERSION = 'v5.15.1';
+    const ABOUT_VERSION = 'v5.15.2';
     const GITHUB_URL = 'https://github.com/BrocadeHutHost/DGUT-ULearningTakeQuizzesAssistant';
 
     /* ------------------------------------------------------------------
