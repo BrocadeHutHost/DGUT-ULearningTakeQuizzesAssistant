@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         优学院助手 + 文档工具（日程/刷课/互评/读书 + MD转Word·PDF + 电子签名）
 // @namespace    https://github.com/BrocadeHutHost
-// @version      5.15.3
+// @version      5.15.4
 // @description  优学院近七天日程（只读活动日历）+ 刷课助手(倍速守卫/自动答题/题库) + 作业互评面板 + 求是读书 + 外观设置 + Markdown 转 Word/PDF(直出下载) + Word 转 PDF + 图片工具 + 手绘电子签名。（已移除课程签到功能，请诚信签到打卡）
 // @author       BrocadeHutHost
 // @match        *://*/*
@@ -2991,8 +2991,8 @@
     /* 两个入口都反代了 /classroomapi（实测未知路径都回 404、真路径回 401），互为兜底 */
     const ATT_APP_BASES = [ATT_APP_BASE, API_HOST + '/classroomapi'];
     const ATT_CFG_KEY = 'dgut_attendance_cfg';
-    const ATT_CACHE_KEY = 'dgut_attendance_cache_v2';   // v2：改用课堂报告口径，旧的 v1 缓存作废
-    const ATT_RESULT_KEY = 'dgut_attendance_result_v2';
+    const ATT_CACHE_KEY = 'dgut_attendance_cache_v3';   // v3：状态字段名/取值放宽，旧缓存作废
+    const ATT_RESULT_KEY = 'dgut_attendance_result_v3';
     const ATT_HOURS_PER_ABSENCE = 2;      // 一次点名缺勤 = 2 课时
     const ATT_PAGE_SIZE = 20;             // 与站点课堂列表一致；服务端可能对 pageSize 设上限
     const ATT_PAGE_MAX = 50;
@@ -3157,19 +3157,40 @@
         return out;
     }
     /**
+     * 从课堂报告的一条记录里取出「考勤状态」的原始值。
+     * 站点不同版本字段名不完全一致（state / status / attendState …），
+     * 也有直接把中文文案塞进状态字段的情况，这里按优先级挨个试。
+     */
+    function attReportStateRaw(p) {
+        if (!p || typeof p !== 'object') return undefined;
+        for (const k of ['state', 'status', 'attendState', 'attendanceState', 'signState', 'attendStatus', 'stateName', 'attendStateName']) {
+            const v = p[k];
+            if (v === undefined || v === null || v === '') continue;
+            if (typeof v === 'object') continue;
+            return v;
+        }
+        return undefined;
+    }
+    /** 这个原始状态是否表示「缺勤」（数值 0，或中文文案含缺勤/旷课/未到） */
+    function attIsAbsentState(raw) {
+        if (raw === undefined || raw === null) return false;
+        const s = String(raw).trim();
+        if (/缺勤|旷课|未到|absent/i.test(s)) return true;
+        const n = Number(s);
+        return Number.isFinite(n) && n === 0;
+    }
+    /**
      * 用「课堂报告」汇总一个课堂（纯函数，主数据源）。
-     * 数据来自站点学生端课堂报告接口
-     *   {app}/wisdomClassroom/student/scoreDetailForClassroom?type=2&classroomId=
-     * 站点 stuExportController 的 handelText() 明确给出 relationType===1 时 state 的含义：
+     * 站点 stuExportController 的 handelText() 给出 relationType===1 时 state 的含义：
      *   0=缺勤 1=已到 2=已到 3=迟到 4=早退 5=病假 6=事假
-     * 这是**考勤结果**，和 classroomActivitys 里的 state（活动状态）不是一回事——
-     * v5.15.0 用活动接口的 state/status 判缺勤，因此漏掉了真实的缺勤记录。
+     * 但字段名/取值在不同版本可能有差异，所以这里同时统计「状态分布」，方便现场核对。
      */
     function attSummarizeReport(classroom, phrases) {
         const cl = classroom || {};
         const out = {
             id: attClassroomIdOf(cl), title: attClassroomTitleOf(cl), time: attClassroomTimeOf(cl),
             rollCalls: 0, absents: 0, picks: 0, unknown: 0, absentList: [], total: 0, source: 'report',
+            stateHist: {},
         };
         const list = Array.isArray(phrases) ? phrases : [];
         out.total = list.length;
@@ -3178,12 +3199,16 @@
             const rt = Number(p.relationType);
             if (rt !== 1) continue;              // 只有 relationType 1 是点名（2投票 3抢答 4选人 …）
             out.rollCalls += 1;
-            const st = Number(p.state);
-            if (st === 0) {
+            const raw = attReportStateRaw(p);
+            if (raw === undefined) { out.unknown += 1; out.stateHist['(无)'] = (out.stateHist['(无)'] || 0) + 1; continue; }
+            const key = String(raw);
+            out.stateHist[key] = (out.stateHist[key] || 0) + 1;
+            if (attIsAbsentState(raw)) {
                 out.absents += 1;
-                out.absentList.push({ kind: attAttendText(st), id: p.relationId != null ? p.relationId : (p.id != null ? p.id : ''), state: st });
-            } else if (!(Number.isFinite(st) && st >= 0 && st <= 6)) {
-                out.unknown += 1;
+                out.absentList.push({ kind: attAttendText(raw), id: p.relationId != null ? p.relationId : (p.id != null ? p.id : ''), state: raw });
+            } else {
+                const n = Number(raw);
+                if (!(Number.isFinite(n) && n >= 0 && n <= 6)) out.unknown += 1;
             }
         }
         return out;
@@ -3225,6 +3250,24 @@
         }
         t.hours = t.absents * ATT_HOURS_PER_ABSENCE;
         return t;
+    }
+
+    /** 汇总所有课堂的点名状态分布（界面/诊断用，便于核对口径） */
+    function attHistOf(courseSummaries) {
+        const hist = {};
+        for (const c of (Array.isArray(courseSummaries) ? courseSummaries : [])) {
+            for (const r of (c && c.rows) || []) {
+                const h = r && r.stateHist;
+                if (!h) continue;
+                for (const k in h) hist[k] = (hist[k] || 0) + h[k];
+            }
+        }
+        return hist;
+    }
+    function attHistText(hist) {
+        const keys = Object.keys(hist || {});
+        if (!keys.length) return '';
+        return keys.map(k => k + '×' + hist[k]).join(' · ');
     }
 
     /* ---------------- 网络（只读 GET） ---------------- */
@@ -3382,7 +3425,7 @@
                         continue;
                     }
                     rows.push(sum);
-                    cache[clid] = { at: Date.now(), row: { rollCalls: sum.rollCalls, absents: sum.absents, picks: sum.picks, unknown: sum.unknown, total: sum.total, absentList: sum.absentList, source: sum.source } };
+                    cache[clid] = { at: Date.now(), row: { rollCalls: sum.rollCalls, absents: sum.absents, picks: sum.picks, unknown: sum.unknown, total: sum.total, absentList: sum.absentList, source: sum.source, stateHist: sum.stateHist } };
                     await attSleep(ATT_REQUEST_GAP_MS);
                 }
                 summaries.push(attSummarizeCourse(cname, rows));
@@ -3417,6 +3460,7 @@
             lines.push(JSON.stringify(rep.slice(0, 60), null, 1));
             const summ = attSummarizeReport({}, rep);
             lines.push('→ 汇总：点名 ' + summ.rollCalls + ' · 缺勤 ' + summ.absents + ' · 异常 ' + summ.unknown);
+            lines.push('→ 状态分布：' + (attHistText(summ.stateHist) || '(无)'));
         } catch (e) { lines.push('--- 课堂报告失败：' + ((e && e.message) || e)); }
         try {
             const acts = await attFetchActivitiesAny(clid);
@@ -3496,6 +3540,7 @@
                     <span>缺勤课时 <b style="color:var(--dgut-error);">${total.hours}</b>（每次 ${ATT_HOURS_PER_ABSENCE} 课时）</span>
                     ${total.unknown ? `<span style="color:var(--dgut-warn);">状态异常 ${total.unknown} 个</span>` : ''}
                 </div>
+                ${(() => { const h = attHistText(attHistOf(rows)); return h ? `<div style="margin-top:6px;font-size:11px;color:var(--dgut-on-surface-variant);word-break:break-all;">点名状态分布：${escapeHtml(h)}</div>` : ''; })()}
             </div>
             <div class="dgut-card dgut-card--tight">
                 <div class="dgut-section-title">分课程明细</div>
@@ -3572,7 +3617,8 @@
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 2000);
         showStatus('已导出 CSV');
-    }    /* ============================================================
+    }
+    /* ============================================================
      * 作业互评
      * ============================================================ */
     function peerRecords() { return GM_getValue(PEER_KEY, []) || []; }
@@ -5858,7 +5904,7 @@ self.onmessage = function (e) {
     /* 必须与 00-userscript-header.js 的 @version 保持一致；
        之前它硬编码成 v5.7.1 一路没改，导致详情页显示的版本号是错的，
        排查问题时会把所有人误导。npm run test:logic 有断言强制两者一致。 */
-    const ABOUT_VERSION = 'v5.15.3';
+    const ABOUT_VERSION = 'v5.15.4';
     const GITHUB_URL = 'https://github.com/BrocadeHutHost/DGUT-ULearningTakeQuizzesAssistant';
 
     /* ------------------------------------------------------------------
