@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         优学院助手 + 文档工具（日程/刷课/互评/读书 + MD转Word·PDF + 电子签名）
 // @namespace    https://github.com/BrocadeHutHost
-// @version      5.15.2
+// @version      5.15.3
 // @description  优学院近七天日程（只读活动日历）+ 刷课助手(倍速守卫/自动答题/题库) + 作业互评面板 + 求是读书 + 外观设置 + Markdown 转 Word/PDF(直出下载) + Word 转 PDF + 图片工具 + 手绘电子签名。（已移除课程签到功能，请诚信签到打卡）
 // @author       BrocadeHutHost
 // @match        *://*/*
@@ -3233,24 +3233,36 @@
         return attCourseListOf(res);
     }
     async function attFetchClassrooms(ocId, limit) {
-        const out = [];
-        /* limit <= 0 表示「全部课堂」：不设条数上限，只受 ATT_PAGE_MAX 页数限制 */
+        /* 课堂列表的 status 过滤在站点上是「全部/进行中/已结束」；为防某些课堂只在
+           某个过滤值下才返回，这里把「全部」与「已结束(2)」各取一遍再按 id 去重。 */
         const want = Number(limit) > 0 ? Number(limit) : Infinity;
-        for (let pn = 1; pn <= ATT_PAGE_MAX; pn++) {
-            const url = `${API_HOST}/courseapi/wisdomClassroom/student/getClassroomList?ocId=${encodeURIComponent(ocId)}` +
-                `&status=&pageNum=${pn}&pageSize=${ATT_PAGE_SIZE}&order=0&lang=zh`;
-            const res = await gmFetchEx(url);
-            if (!apiOk(res)) throw new Error('课堂列表接口返回异常：' + (apiMessage(res) || apiRaw(res)));
-            const box = (res && (res.result || res.data)) || res || {};
-            const list = Array.isArray(box.list) ? box.list : [];
-            if (!list.length) break;                    // 没有更多了
-            out.push.apply(out, list);
-            const total = attTotalOf(res);
-            /* 不能按「本页不足 pageSize」判断结束：服务端可能把 pageSize 压到比我们请求的更小，
-               那样第一页就会被误判成最后一页（v5.15.0 因此漏掉过早期课堂）。以 total 为准。 */
-            if (total && out.length >= total) break;
+        const seen = new Set();
+        const out = [];
+        for (const status of ['', '2']) {
+            let got = 0;
+            for (let pn = 1; pn <= ATT_PAGE_MAX; pn++) {
+                const url = `${API_HOST}/courseapi/wisdomClassroom/student/getClassroomList?ocId=${encodeURIComponent(ocId)}` +
+                    `&status=${status}&pageNum=${pn}&pageSize=${ATT_PAGE_SIZE}&order=0&lang=zh`;
+                const res = await gmFetchEx(url);
+                if (!apiOk(res)) throw new Error('课堂列表接口返回异常：' + (apiMessage(res) || apiRaw(res)));
+                const box = (res && (res.result || res.data)) || res || {};
+                const list = Array.isArray(box.list) ? box.list : [];
+                if (!list.length) break;                    // 没有更多了
+                for (const c of list) {
+                    const id = attClassroomIdOf(c);
+                    if (id && seen.has(id)) continue;
+                    if (id) seen.add(id);
+                    out.push(c);
+                    got += 1;
+                }
+                const total = attTotalOf(res);
+                /* 不能按「本页不足 pageSize」判断结束：服务端可能把 pageSize 压到比我们请求的更小，
+                   那样第一页就会被误判成最后一页（v5.15.0 因此漏掉过早期课堂）。以 total 为准。 */
+                if (total && got >= total) break;
+                if (out.length >= want) break;
+                await attSleep(ATT_REQUEST_GAP_MS);
+            }
             if (out.length >= want) break;
-            await attSleep(ATT_REQUEST_GAP_MS);
         }
         return out;
     }
@@ -3413,6 +3425,28 @@
             const s2 = attSummarizeClassroom({}, acts, false);
             lines.push('→ 汇总：点名 ' + s2.rollCalls + ' · 缺勤 ' + s2.absents + ' · 异常 ' + s2.unknown);
         } catch (e) { lines.push('--- 课堂活动失败：' + ((e && e.message) || e)); }
+        /* 再确认这堂课到底在不在「课堂列表」里——不在列表里就永远不会被统计到 */
+        try {
+            const courses = await attFetchCourses();
+            lines.push('--- 课程数：' + courses.length + '，逐门课查该课堂是否在列表中 ---');
+            let found = false;
+            for (const c of courses) {
+                const cid = attCourseIdOf(c);
+                if (!cid) continue;
+                try {
+                    const cls = await attFetchClassrooms(cid, 0);
+                    const hit = cls.find(x => attClassroomIdOf(x) === clid);
+                    if (hit) {
+                        found = true;
+                        lines.push(`✔ 在《${attCourseNameOf(c)}》(${cid}) 的 ${cls.length} 个课堂里找到：` + JSON.stringify(hit));
+                    } else {
+                        lines.push(`· 《${attCourseNameOf(c)}》(${cid})：${cls.length} 个课堂，无此课堂`);
+                    }
+                } catch (e) { lines.push(`· 《${attCourseNameOf(c)}》(${cid}) 课堂列表失败：${(e && e.message) || e}`); }
+                await attSleep(ATT_REQUEST_GAP_MS);
+            }
+            lines.push(found ? '→ 结论：课堂在列表中，问题在考勤数据本身' : '→ 结论：课堂不在任何课程的课堂列表里（所以统计不到）');
+        } catch (e) { lines.push('--- 课堂归属检查失败：' + ((e && e.message) || e)); }
         outEl.value = lines.join('\n').slice(0, 60000);
     }
 
@@ -5824,7 +5858,7 @@ self.onmessage = function (e) {
     /* 必须与 00-userscript-header.js 的 @version 保持一致；
        之前它硬编码成 v5.7.1 一路没改，导致详情页显示的版本号是错的，
        排查问题时会把所有人误导。npm run test:logic 有断言强制两者一致。 */
-    const ABOUT_VERSION = 'v5.15.2';
+    const ABOUT_VERSION = 'v5.15.3';
     const GITHUB_URL = 'https://github.com/BrocadeHutHost/DGUT-ULearningTakeQuizzesAssistant';
 
     /* ------------------------------------------------------------------
