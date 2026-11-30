@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         优学院助手 + 文档工具（日程/刷课/互评/读书 + MD转Word·PDF + 电子签名）
 // @namespace    https://github.com/BrocadeHutHost
-// @version      5.15.7
+// @version      5.15.8
 // @description  优学院近七天日程（只读活动日历）+ 刷课助手(倍速守卫/自动答题/题库) + 作业互评面板 + 求是读书 + 外观设置 + Markdown 转 Word/PDF(直出下载) + Word 转 PDF + 图片工具 + 手绘电子签名。（已移除课程签到功能，请诚信签到打卡）
 // @author       BrocadeHutHost
 // @match        *://*/*
@@ -2993,8 +2993,8 @@
     /* 两个入口都反代了 /classroomapi（实测未知路径都回 404、真路径回 401），互为兜底 */
     const ATT_APP_BASES = [ATT_APP_BASE, API_HOST + '/classroomapi'];
     const ATT_CFG_KEY = 'dgut_attendance_cfg';
-    const ATT_CACHE_KEY = 'dgut_attendance_cache_v3';   // v3：状态字段名/取值放宽，旧缓存作废
-    const ATT_RESULT_KEY = 'dgut_attendance_result_v3';
+    const ATT_CACHE_KEY = 'dgut_attendance_cache_v4';   // v3：状态字段名/取值放宽，旧缓存作废
+    const ATT_RESULT_KEY = 'dgut_attendance_result_v4';
     const ATT_HOURS_PER_ABSENCE = 2;      // 一次点名缺勤 = 2 课时
     const ATT_PAGE_SIZE = 20;             // 与站点课堂列表一致；服务端可能对 pageSize 设上限
     const ATT_PAGE_MAX = 50;
@@ -5968,7 +5968,7 @@ self.onmessage = function (e) {
     /* 必须与 00-userscript-header.js 的 @version 保持一致；
        之前它硬编码成 v5.7.1 一路没改，导致详情页显示的版本号是错的，
        排查问题时会把所有人误导。npm run test:logic 有断言强制两者一致。 */
-    const ABOUT_VERSION = 'v5.15.7';
+    const ABOUT_VERSION = 'v5.15.8';
     const GITHUB_URL = 'https://github.com/BrocadeHutHost/DGUT-ULearningTakeQuizzesAssistant';
 
     /* ------------------------------------------------------------------
